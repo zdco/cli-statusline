@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from threading import Event
 import unittest
 from unittest.mock import patch
 from datetime import datetime, timezone
@@ -46,10 +47,49 @@ class StatuslineTests(unittest.TestCase):
     def test_git_branch_and_no_repo(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(s.git_branch(tmp), '')
-            s._BRANCH_CACHE.clear()
+            s._BRANCH_CACHE[tmp][2].result(timeout=5)
+            self.assertEqual(s.git_branch(tmp), '')
+            s._BRANCH_CACHE.pop(tmp)
             subprocess.run(['git', 'init', '-q', '-b', 'demo', tmp], check=True)
             subprocess.run(['git', '-C', tmp, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'initial'], check=True)
+            self.assertEqual(s.git_branch(tmp), '')
+            s._BRANCH_CACHE[tmp][2].result(timeout=5)
             self.assertEqual(s.git_branch(tmp), 'demo')
+
+    def test_slow_git_does_not_block_or_duplicate_refresh(self):
+        started, release = Event(), Event()
+
+        def slow_git(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError('render waited for Git')
+            return subprocess.CompletedProcess(args, 0, stdout='new\n')
+
+        cwd = '/slow'
+        state = {'thread': {'workspace': {'cwd': cwd}}}
+        with patch.dict(s._BRANCH_CACHE, {cwd: (-10, 'old', None)}), \
+                patch.object(subprocess, 'run', side_effect=slow_git) as run:
+            try:
+                self.assertEqual(plain(s.render(state)), 'Codex | /slow (old)')
+                self.assertTrue(started.wait(2))
+                pending = s._BRANCH_CACHE[cwd][2]
+                self.assertEqual(plain(s.render(state)), 'Codex | /slow (old)')
+                self.assertIs(s._BRANCH_CACHE[cwd][2], pending)
+            finally:
+                release.set()
+            pending.result(timeout=2)
+            self.assertEqual(s.git_branch(cwd), 'new')
+            self.assertEqual(s.git_branch(cwd), 'new')
+            run.assert_called_once()
+
+    def test_git_timeout_preserves_cached_branch(self):
+        cwd = '/timeout'
+        with patch.dict(s._BRANCH_CACHE, {cwd: (-10, 'main', None)}), \
+                patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 2)):
+            self.assertEqual(s.git_branch(cwd), 'main')
+            s._BRANCH_CACHE[cwd][2].result(timeout=2)
+            self.assertEqual(s.git_branch(cwd), 'main')
+            self.assertIsNone(s._BRANCH_CACHE[cwd][2])
 
     def test_duration_is_per_thread(self):
         a = '00000000-0000-0000-0000-000000000001'

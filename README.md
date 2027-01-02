@@ -110,7 +110,8 @@ status_line_provider = { server = "cli-statusline", tool = "statusline" }
 ### 显示与数据来源
 
 - 模型、推理等级、目录、上下文和 Token 使用 Codex 当前显示会话的实时快照。
-- Git 分支从当前目录查询，缓存 5 秒，非 Git 仓库自动隐藏。
+- Git 分支在后台查询，缓存 5 秒。首次查询完成前隐藏分支，后续刷新期间或查询超时时
+  保留上次结果。非 Git 仓库自动隐藏分支。
 - 会话时长从 `$CODEX_HOME/sessions`（默认 `~/.codex/sessions`）中匹配会话的
   rollout 首条记录计算，不足一分钟隐藏。若本地记录不可用则隐藏，不使用其他会话的数据。
 - 累计 Token 为总输入与输出之和，总输入已包含缓存 Token，避免重复累加。

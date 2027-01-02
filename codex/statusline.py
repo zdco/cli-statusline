@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime
 
@@ -30,6 +31,7 @@ MAGENTA = "#FF55FF"
 WHITE = "#AAAAAA"
 BRIGHT_WHITE = "#FFFFFF"
 DIM = "#808080"
+_GIT_WORKER = ThreadPoolExecutor(max_workers=1)
 _BRANCH_CACHE = {}
 _START_CACHE = {}
 
@@ -42,25 +44,36 @@ def fmt_tokens(n):
     return str(n)
 
 
+def _read_branch(cwd, previous):
+    try:
+        result = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
+        )
+        branch = result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        branch = previous
+    return time.monotonic(), branch
+
+
 def git_branch(cwd):
-    now = time.monotonic()
-    cached = _BRANCH_CACHE.get(cwd)
-    if cached and now - cached[0] < 5:
-        return cached[1]
-    branch = ""
-    if cwd:
-        try:
-            result = subprocess.run(
-                ["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
-                capture_output=True, text=True, timeout=0.3,
-            )
-            if result.returncode == 0:
-                branch = result.stdout.strip()
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-    if len(_BRANCH_CACHE) >= 256:
-        _BRANCH_CACHE.clear()
-    _BRANCH_CACHE[cwd] = (now, branch)
+    """Only the MCP thread touches the cache. Never wait for Git on a read."""
+    if not cwd:
+        return ""
+    updated, branch, pending = _BRANCH_CACHE.get(cwd, (None, "", None))
+    if pending is not None:
+        if not pending.done():
+            return branch
+        updated, branch = pending.result()
+        pending = None
+    if updated is None or time.monotonic() - updated >= 5:
+        if len(_BRANCH_CACHE) >= 256 and cwd not in _BRANCH_CACHE:
+            oldest = next(iter(_BRANCH_CACHE))
+            _, _, evicted = _BRANCH_CACHE.pop(oldest)
+            if evicted is not None:
+                evicted.cancel()
+        pending = _GIT_WORKER.submit(_read_branch, cwd, branch)
+    _BRANCH_CACHE[cwd] = (updated, branch, pending)
     return branch
 
 
